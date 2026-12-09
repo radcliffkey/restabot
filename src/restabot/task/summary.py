@@ -8,14 +8,14 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 from google import genai
-from google.genai.types import GenerateContentConfig, ThinkingConfig, ThinkingLevel
+from google.genai.types import GenerateContentConfig, GenerateContentResponse, ThinkingConfig, ThinkingLevel
 
 from restabot.model import DailySummary, OcrTaskOutput, Restaurant, SummaryTaskInput, SummaryTaskOutput
 from restabot.util import retry_with_exponential_backoff
 
 LOG = logging.getLogger(f'{__package__}.summary')
 
-MODEL = 'gemini-3.5-flash-lite'
+MODEL = 'gemini-4-hydrogen'
 
 SUMMARY_PROMPT_TMPL = (
     'Please analyze the following restaurant menus and create a listing.'
@@ -33,6 +33,21 @@ SUMMARY_PROMPT_TMPL = (
     'Restaurant menus:\n\n'
     '{menus}'
 )
+
+
+def summary_from_response(response: GenerateContentResponse) -> DailySummary:
+    """
+    Build a summary from a plain-text model response.
+
+    :param response: Gemini generateContent response.
+    :return: Summary whose text is the model's visible reply.
+    :raises ValueError: If the response has no visible text.
+    """
+    text = (response.text or '').strip()
+    if not text:
+        finish_reason = response.candidates[0].finish_reason if response.candidates else None
+        raise ValueError(f'Empty summary (finish_reason={finish_reason})')
+    return DailySummary(text=text)
 
 
 def get_summary_prompt(date: datetime.date, menus: list[dict[str, object]]) -> str:
@@ -78,18 +93,12 @@ async def summary_task(input: SummaryTaskInput) -> SummaryTaskOutput:
                     model=MODEL,
                     contents=prompt,
                     config=GenerateContentConfig(
-                        response_mime_type='application/json',
-                        response_schema=DailySummary,
                         temperature=0.0,
-                        thinking_config=ThinkingConfig(thinking_level=ThinkingLevel.MEDIUM),
+                        max_output_tokens=65536,
+                        thinking_config=ThinkingConfig(thinking_level=ThinkingLevel.LOW),
                     ),
                 )
-                if not isinstance(response.parsed, DailySummary):
-                    LOG.error(
-                        f'Unexpected response type: {type(response.parsed)}, response: {response.model_dump_json()}'
-                    )
-                    raise ValueError('Unexpected response type')
-                return response.parsed
+                return summary_from_response(response)
 
             parsed_summary = await retry_with_exponential_backoff(generate_content)
             return SummaryTaskOutput(summary=parsed_summary, date=ocr_output.date)
